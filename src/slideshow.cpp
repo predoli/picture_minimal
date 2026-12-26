@@ -1,5 +1,12 @@
 #include "slideshow.hpp"
 
+#include "photo_compositor.hpp"
+
+#include <lvgl.h>
+
+#include <algorithm>
+#include <chrono>
+#include <iostream>
 #include <utility>
 
 namespace frame {
@@ -42,9 +49,32 @@ lv_obj_t* create_layer(lv_obj_t* parent)
     return img;
 }
 
-} // namespace
+/** Two stacked LVGL image objects, blended on the CPU. */
+class LvglSlideshow final : public Slideshow {
+public:
+    LvglSlideshow();
 
-Slideshow::Slideshow()
+    void show(std::unique_ptr<FrameImage> image, uint32_t fade_ms) override;
+    void set_visible(bool visible) override;
+    void tick() override {} // LVGL's own animation timer drives the fade
+    bool fading() const noexcept override { return m_fading; }
+
+private:
+    struct Layer {
+        lv_obj_t* obj{nullptr};
+        std::unique_ptr<FrameImage> image;
+    };
+
+    static void set_img_opa(void* obj, int32_t value);
+    static void fade_done_cb(lv_anim_t* anim);
+    void on_fade_done();
+
+    Layer m_front; // currently visible
+    Layer m_back;  // incoming, drawn on top while fading in
+    bool m_fading{false};
+};
+
+LvglSlideshow::LvglSlideshow()
 {
     lv_obj_t* screen = lv_scr_act();
     lv_obj_set_style_bg_color(screen, lv_color_black(), LV_PART_MAIN);
@@ -54,7 +84,7 @@ Slideshow::Slideshow()
     m_back.obj = create_layer(screen);
 }
 
-void Slideshow::set_img_opa(void* obj, int32_t value)
+void LvglSlideshow::set_img_opa(void* obj, int32_t value)
 {
     // A real two-argument callback. lv_obj_set_style_img_opa takes three
     // parameters, so casting it to lv_anim_exec_xcb_t (as the original sketch
@@ -63,12 +93,12 @@ void Slideshow::set_img_opa(void* obj, int32_t value)
                              LV_PART_MAIN);
 }
 
-void Slideshow::fade_done_cb(lv_anim_t* anim)
+void LvglSlideshow::fade_done_cb(lv_anim_t* anim)
 {
-    static_cast<Slideshow*>(anim->user_data)->on_fade_done();
+    static_cast<LvglSlideshow*>(anim->user_data)->on_fade_done();
 }
 
-void Slideshow::show(std::unique_ptr<FrameImage> image, uint32_t fade_ms)
+void LvglSlideshow::show(std::unique_ptr<FrameImage> image, uint32_t fade_ms)
 {
     if (image == nullptr) {
         return;
@@ -101,7 +131,7 @@ void Slideshow::show(std::unique_ptr<FrameImage> image, uint32_t fade_ms)
     lv_anim_start(&fade_in);
 }
 
-void Slideshow::on_fade_done()
+void LvglSlideshow::on_fade_done()
 {
     m_fading = false;
 
@@ -117,7 +147,7 @@ void Slideshow::on_fade_done()
     lv_obj_move_foreground(m_front.obj);
 }
 
-void Slideshow::set_visible(bool visible)
+void LvglSlideshow::set_visible(bool visible)
 {
     for (lv_obj_t* obj : {m_front.obj, m_back.obj}) {
         if (visible) {
@@ -126,6 +156,99 @@ void Slideshow::set_visible(bool visible)
             lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
         }
     }
+}
+
+/** Hands the photos to the display hardware and only steers the opacity. */
+class CompositedSlideshow final : public Slideshow {
+public:
+    explicit CompositedSlideshow(PhotoCompositor& compositor) : m_compositor{compositor} {}
+
+    void show(std::unique_ptr<FrameImage> image, uint32_t fade_ms) override
+    {
+        if (image == nullptr) {
+            return;
+        }
+        if (m_fading) {
+            finish(); // settle the running fade so the layers are in a known state
+        }
+        // The compositor keeps its own copy, so the mapping ends with this call.
+        m_compositor.load(*image);
+        m_visible = true;
+        m_fading = true;
+        m_duration = std::chrono::milliseconds{std::max<uint32_t>(fade_ms, 1)};
+        m_steps = 0;
+        m_start = Clock::now(); // after the copy, so that it does not eat into the fade
+    }
+
+    void set_visible(bool visible) override
+    {
+        // Becoming visible needs no action: the next show() takes the screen.
+        if (visible || !m_visible) {
+            return;
+        }
+        m_visible = false;
+        m_fading = false;
+        m_compositor.show_ui();
+        lv_obj_invalidate(lv_scr_act()); // its last flushes were ignored
+    }
+
+    void tick() override
+    {
+        if (!m_fading) {
+            return;
+        }
+        // Opacity follows the clock rather than a step count, so a missed
+        // refresh makes the fade coarser but never longer.
+        const std::chrono::duration<float> elapsed = Clock::now() - m_start;
+        const float opacity = elapsed / m_duration;
+        if (opacity >= 1.0F) {
+            finish();
+            return;
+        }
+        switch (m_compositor.blend(opacity)) {
+        case PhotoCompositor::Result::shown:
+            ++m_steps;
+            break;
+        case PhotoCompositor::Result::busy:
+            break;
+        case PhotoCompositor::Result::failed:
+            finish(); // a hard cut beats a photo that never arrives
+            break;
+        }
+    }
+
+    bool fading() const noexcept override { return m_fading; }
+
+private:
+    using Clock = std::chrono::steady_clock;
+
+    void finish()
+    {
+        m_fading = false;
+        m_compositor.promote();
+        const std::chrono::duration<double> elapsed = Clock::now() - m_start;
+        std::cout << "[frame] hardware cross-fade: " << m_steps << " steps in "
+                  << static_cast<int>(elapsed.count() * 1000) << " ms ("
+                  << static_cast<int>(m_steps / std::max(elapsed.count(), 0.001) + 0.5)
+                  << " per second)\n";
+    }
+
+    PhotoCompositor& m_compositor;
+    bool m_visible{false};
+    bool m_fading{false};
+    int m_steps{0};
+    Clock::time_point m_start{};
+    std::chrono::duration<float> m_duration{1.0F};
+};
+
+} // namespace
+
+std::unique_ptr<Slideshow> Slideshow::create(PhotoCompositor* compositor)
+{
+    if (compositor != nullptr) {
+        return std::make_unique<CompositedSlideshow>(*compositor);
+    }
+    return std::make_unique<LvglSlideshow>();
 }
 
 } // namespace frame

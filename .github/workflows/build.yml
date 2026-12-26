@@ -63,11 +63,15 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build pkg-config libsdl2-dev
+            cmake ninja-build pkg-config libsdl2-dev libdrm-dev
           cmake -B build -G Ninja -DFRAME_DISPLAY=sdl
           # LVGL defines demo and example targets with no way to switch them
           # off, so build ours by name rather than the default "all".
           cmake --build build --target PictureMinimal
+          # The Pi's display backend cannot be compiled on the Mac at all, and
+          # the aarch64 job only runs for tags, so catch breakage here.
+          cmake -B build-drm -G Ninja -DFRAME_DISPLAY=drm
+          cmake --build build-drm --target PictureMinimal
 
   # The Pi artifacts are built with ordinary Debian tooling rather than through
   # Nix. Nix was cross-compiling via pkgsCross, and cross-built derivations are

@@ -8,20 +8,25 @@
 
 namespace frame {
 
+class PhotoCompositor;
+
 /**
- * Owns the LVGL display driver and its draw buffer.
+ * The panel, or the window standing in for it.
  *
- * Two implementations exist behind one compile-time switch (FRAME_DISPLAY):
- * DRM/fbdev on the Pi, SDL2 on the development Mac. The distinction is confined
- * to display_backend.cpp; nothing else in the frontend knows which is active.
+ * Every backend gives LVGL a screen to draw on. A backend may also offer a
+ * PhotoCompositor, which cross-fades photos in hardware; without one, photos
+ * are drawn and blended by LVGL on the CPU.
  *
- * The lv_disp_drv_t and lv_disp_draw_buf_t must outlive the display, so they are
- * members rather than locals.
+ * Exactly one implementation is compiled in, chosen by the CMake option
+ * FRAME_DISPLAY: display_drm.cpp on the Pi, display_sdl.cpp on the development
+ * Mac, display_fbdev.cpp as a plain fallback. Each defines create().
  */
 class DisplayBackend {
 public:
-    DisplayBackend();
-    ~DisplayBackend();
+    /** Open the display. Throws DisplayError. */
+    static std::unique_ptr<DisplayBackend> create();
+
+    virtual ~DisplayBackend() = default;
 
     DisplayBackend(const DisplayBackend&) = delete;
     DisplayBackend& operator=(const DisplayBackend&) = delete;
@@ -30,20 +35,37 @@ public:
     lv_coord_t height() const noexcept { return m_height; }
 
     /** Human-readable backend name, for logs. */
-    static const char* name() noexcept;
+    virtual const char* name() const noexcept = 0;
+
+    /** Hardware photo blending, or nullptr if this display cannot do it. */
+    virtual PhotoCompositor* compositor() noexcept { return nullptr; }
+
+    /** Handle window events. Returns false once the user asked to quit. */
+    virtual bool pump_events() { return true; }
+
+protected:
+    DisplayBackend() = default;
+
+    /** Register with LVGL. Call once, when the geometry is known. */
+    void attach_lvgl(int width, int height);
+
+    /** Show LVGL's rendered pixels; must end in lv_disp_flush_ready(). */
+    virtual void flush(lv_disp_drv_t* drv, const lv_area_t* area, lv_color_t* pixels) = 0;
 
 private:
+    static void flush_cb(lv_disp_drv_t* drv, const lv_area_t* area, lv_color_t* pixels);
+
     lv_coord_t m_width{0};
     lv_coord_t m_height{0};
 
-    // One full-screen buffer. Sizing it to the whole panel keeps each refresh to
-    // a single flush; a partial buffer would make the DRM driver memcpy the
-    // entire framebuffer once per flush, which is ruinous during a full-screen
-    // cross-fade on a Pi Zero.
+    // One full-screen buffer, so each refresh is a single flush covering the
+    // whole panel. Backends rely on that: they never see a partial area.
+    //
+    // The driver and draw buffer structs must outlive the display, so they are
+    // members rather than locals.
     std::vector<lv_color_t> m_draw_pixels;
     lv_disp_draw_buf_t m_draw_buf{};
     lv_disp_drv_t m_disp_drv{};
-    lv_disp_t* m_disp{nullptr};
 };
 
 /** Thrown when the panel cannot be opened or reports no usable geometry. */

@@ -40,20 +40,6 @@ target_compile_definitions(frame_config INTERFACE
 # undefined at link time. GCC 10+ and clang 15+ already behave this way.
 target_compile_options(frame_config INTERFACE -fno-common)
 
-if(FRAME_DISPLAY STREQUAL "drm")
-    target_compile_definitions(frame_config INTERFACE FRAME_DISPLAY_DRM)
-elseif(FRAME_DISPLAY STREQUAL "fbdev")
-    target_compile_definitions(frame_config INTERFACE FRAME_DISPLAY_FBDEV)
-elseif(FRAME_DISPLAY STREQUAL "sdl")
-    target_compile_definitions(frame_config INTERFACE
-        FRAME_DISPLAY_SDL
-        FRAME_SDL_WIDTH=${FRAME_SDL_WIDTH}
-        FRAME_SDL_HEIGHT=${FRAME_SDL_HEIGHT}
-    )
-else()
-    message(FATAL_ERROR "FRAME_DISPLAY must be drm, fbdev or sdl (got '${FRAME_DISPLAY}')")
-endif()
-
 # --------------------------------------------------------------------------
 # LVGL
 # --------------------------------------------------------------------------
@@ -61,31 +47,31 @@ add_subdirectory(libs/lvgl)
 target_link_libraries(lvgl PUBLIC frame_config)
 
 # --------------------------------------------------------------------------
-# lv_drivers: only the one backend actually in use, rather than the whole set.
+# Display backend: one implementation of DisplayBackend plus what it links to.
 # --------------------------------------------------------------------------
-if(FRAME_DISPLAY STREQUAL "drm")
-    set(FRAME_DRIVER_SOURCES libs/lv_drivers/display/drm.c)
-elseif(FRAME_DISPLAY STREQUAL "fbdev")
-    set(FRAME_DRIVER_SOURCES libs/lv_drivers/display/fbdev.c)
-else()
-    set(FRAME_DRIVER_SOURCES
-        libs/lv_drivers/sdl/sdl.c
-        libs/lv_drivers/sdl/sdl_common.c
-    )
-endif()
-
-add_library(frame_drivers STATIC ${FRAME_DRIVER_SOURCES})
-target_include_directories(frame_drivers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/libs/lv_drivers)
-target_link_libraries(frame_drivers PUBLIC frame_config lvgl)
+add_library(frame_display INTERFACE)
+target_sources(frame_display INTERFACE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/display_${FRAME_DISPLAY}.cpp)
 
 if(FRAME_DISPLAY STREQUAL "drm")
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(LIBDRM REQUIRED IMPORTED_TARGET libdrm)
-    target_link_libraries(frame_drivers PUBLIC PkgConfig::LIBDRM)
+    target_link_libraries(frame_display INTERFACE PkgConfig::LIBDRM)
 elseif(FRAME_DISPLAY STREQUAL "sdl")
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
-    target_link_libraries(frame_drivers PUBLIC PkgConfig::SDL2)
+    target_link_libraries(frame_display INTERFACE PkgConfig::SDL2)
+    target_compile_definitions(frame_display INTERFACE
+        FRAME_SDL_WIDTH=${FRAME_SDL_WIDTH}
+        FRAME_SDL_HEIGHT=${FRAME_SDL_HEIGHT}
+    )
+elseif(FRAME_DISPLAY STREQUAL "fbdev")
+    add_library(frame_fbdev STATIC libs/lv_drivers/display/fbdev.c)
+    target_include_directories(frame_fbdev PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/libs/lv_drivers)
+    target_link_libraries(frame_fbdev PUBLIC frame_config lvgl)
+    target_link_libraries(frame_display INTERFACE frame_fbdev)
+else()
+    message(FATAL_ERROR "FRAME_DISPLAY must be drm, fbdev or sdl (got '${FRAME_DISPLAY}')")
 endif()
 
 # --------------------------------------------------------------------------
@@ -98,10 +84,11 @@ add_executable(PictureMinimal
     src/frame_image.cpp
     src/ipc_client.cpp
     src/pairing_screen.cpp
+    src/photo_compositor.cpp
     src/slideshow.cpp
 )
 
-target_link_libraries(PictureMinimal PRIVATE frame_config lvgl frame_drivers)
+target_link_libraries(PictureMinimal PRIVATE frame_config lvgl frame_display)
 target_compile_options(PictureMinimal PRIVATE -Wall -Wextra)
 
 # The CMake target keeps its historical name, but the installed binary is called

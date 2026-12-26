@@ -2,6 +2,7 @@
 #include "frame_image.hpp"
 #include "ipc_client.hpp"
 #include "pairing_screen.hpp"
+#include "photo_compositor.hpp"
 #include "slideshow.hpp"
 
 #include <lvgl.h>
@@ -57,6 +58,10 @@ struct Settings {
     // should appear rather than waiting out a full slideshow interval.
     std::chrono::milliseconds pairing_poll = std::chrono::seconds{2};
 
+    // FRAME_COMPOSITOR=off forces the LVGL fade, to compare the two or to rule
+    // the hardware path out when something looks wrong.
+    bool use_compositor = env_or("FRAME_COMPOSITOR", "on") != "off";
+
     // A backend that is down should not turn into a busy loop.
     std::chrono::milliseconds retry = std::chrono::seconds{5};
 };
@@ -78,20 +83,24 @@ int main()
 
     std::unique_ptr<frame::DisplayBackend> display;
     try {
-        display = std::make_unique<frame::DisplayBackend>();
+        display = frame::DisplayBackend::create();
     } catch (const frame::DisplayError& error) {
         std::cerr << "[frame] display init failed: " << error.what() << '\n';
         return 1;
     }
 
-    std::cout << "[frame] " << frame::DisplayBackend::name() << " display "
+    std::cout << "[frame] " << display->name() << " display "
               << display->width() << "x" << display->height() << ", socket "
               << settings.socket_path << '\n';
     std::cout << "[frame] " << settings.interval.count() << " ms per photo, "
               << settings.fade.count() << " ms cross-fade, polling every "
               << settings.pairing_poll.count() << " ms while idle\n";
 
-    frame::Slideshow slideshow;
+    frame::PhotoCompositor* compositor =
+        settings.use_compositor ? display->compositor() : nullptr;
+    std::cout << "[frame] cross-fades are blended by "
+              << (compositor != nullptr ? "the display hardware" : "LVGL on the CPU") << '\n';
+    const auto slideshow = frame::Slideshow::create(compositor);
     frame::PairingScreen pairing{display->width(), display->height()};
     frame::IpcClient client{settings.socket_path};
 
@@ -107,7 +116,11 @@ int main()
     bool backend_reachable = true;
 
     while (!g_stop.load()) {
+        if (!display->pump_events()) {
+            break;
+        }
         lv_timer_handler();
+        slideshow->tick();
 
         const auto now = std::chrono::steady_clock::now();
 
@@ -133,9 +146,9 @@ int main()
                         auto mapped = std::make_unique<frame::FrameImage>(
                             image->blob, image->width, image->height, image->stride);
                         pairing.hide();
-                        slideshow.set_visible(true);
-                        slideshow.show(std::move(mapped),
-                                       static_cast<uint32_t>(settings.fade.count()));
+                        slideshow->set_visible(true);
+                        slideshow->show(std::move(mapped),
+                                        static_cast<uint32_t>(settings.fade.count()));
                         last_id = image->id;
                         last_notice.clear();
                         std::cout << "[frame] showing " << image->name << " (" << image->width
@@ -151,7 +164,7 @@ int main()
                     }
                 } else if (const auto* prompt = std::get_if<frame::PairingRequired>(&*reply)) {
                     backend_reachable = true;
-                    slideshow.set_visible(false);
+                    slideshow->set_visible(false);
                     pairing.show_pairing(prompt->url, prompt->host);
                     if (last_notice != prompt->url) {
                         std::cout << "[frame] showing the pairing QR for " << prompt->host << ": "
@@ -162,7 +175,7 @@ int main()
                     next_request = now + settings.pairing_poll;
                 } else if (const auto* empty = std::get_if<frame::NothingToShow>(&*reply)) {
                     backend_reachable = true;
-                    slideshow.set_visible(false);
+                    slideshow->set_visible(false);
                     pairing.show_message(empty->message);
                     if (last_notice != empty->message) {
                         std::cout << "[frame] nothing to show: " << empty->message << '\n';
@@ -176,9 +189,9 @@ int main()
             pending = client.request(display->width(), display->height(), last_id);
         }
 
-        // LVGL's default refresh period is 30 ms; polling at 5 ms keeps fades
-        // smooth without spinning the CPU.
-        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        // During a fade, wake often enough to have the next step ready for every
+        // refresh of a 60 Hz panel. Otherwise 5 ms is ample.
+        std::this_thread::sleep_for(std::chrono::milliseconds{slideshow->fading() ? 1 : 5});
     }
 
     std::cout << "[frame] shutting down\n";

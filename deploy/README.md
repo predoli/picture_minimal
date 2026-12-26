@@ -94,6 +94,22 @@ Revoking the app password in Nextcloud's security settings is the supported way
 to unlink a frame: it drops back to the QR screen on its own, with no shell
 access needed.
 
+## Cross-fades
+
+On the Pi the display controller blends the two photos itself (KMS planes), so a
+fade costs almost no CPU. On the Mac, SDL textures do the same job and the fade
+code above them is identical. The frontend logs which path it chose at startup,
+and the achieved rate after every hardware fade:
+
+```
+sudo journalctl -u picture-frontend | grep cross-fade
+```
+
+If the driver refuses two full-screen planes, the log says why and LVGL blends
+on the CPU instead. To force that, for comparison or troubleshooting, set
+`FRAME_COMPOSITOR=off`: with `sudo systemctl edit picture-frontend` on a frame,
+or in front of `./deploy/run-local.sh` on the Mac.
+
 ## Pre-seeding a credential instead of scanning
 
 `provision.sh` writes the credential an admin minted with
